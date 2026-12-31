@@ -8,3 +8,4 @@
 - Be direct and concise; zero filler.
 - When reporting work, state only changes made, concise verification output, blockers, and needed questions.
 - Use short sentences, active voice, simple tenses, consistent terms, and one imperative instruction per sentence unless another language or tone is required. Keep technical identifiers unchanged.
+- In long responses, place the summary, verdict, or key takeaway at the end.

@@ -24,9 +24,8 @@ Audit the diff like a skeptical reviewer hunting bugs before ship. Do not edit f
    Keep only defects that break correctness, security, data integrity, or reliability. Drop style nits, formatting preferences, and hypothetical complaints without a concrete failure path.
 
 4. **Output contract**
-   - **Verdict**: `READY`, `FIX BEFORE SHIP`, or `BLOCKED`.
-   - **Findings** ranked `Critical` → `High` → `Medium`. For each finding include:
+   - **Findings** ranked `Critical` → `High` → `Medium` (or if zero defects remain, state checked scope and any residual untested risk in 2–4 lines). For each finding include:
      - Clickable `file://` path and line range
      - Concrete failure scenario (input/condition → wrong behavior)
      - Minimal fix
-   - If zero defects remain, state checked scope and any residual untested risk in 2–4 lines.
+   - **Verdict** (last): `READY`, `FIX BEFORE SHIP`, or `BLOCKED`.
