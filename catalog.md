@@ -9,4 +9,4 @@
 # Formats: opencode-jsonc | pi-models
 # Paths may use shell expansions ($HOME, ${XDG_CONFIG_HOME:-$HOME/.config}), evaluated at run time.
 # Provider id, base URL, and API key are read from the environment:
-#   NUTARALINE_API_KEY / GUTSAI_API_KEY, exported by ~/.config/agent-env.sh.
+#   NUTARALINE_API_KEY, exported by ~/.config/agent-env.sh.

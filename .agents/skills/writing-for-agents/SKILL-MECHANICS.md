@@ -1,22 +1,25 @@
-# Skill mechanics
+# Skill Mechanics (Antigravity)
 
-The skill-specific branch of [`writing-for-agents`](SKILL.md): what changes when the document is a skill (frontmatter, the invocation choice, and router skills). Everything else about writing it is the universal reference in `SKILL.md`.
+Skill-specific branch of [writing-for-agents](./SKILL.md).
 
-## Invocation
+## Frontmatter
 
-Two choices, trading the two loads:
+Every `SKILL.md` starts with YAML frontmatter containing:
+- `name`: lowercase hyphenated identifier matching the directory name.
+- `description`: trigger branches (model-invoked) or a one-line human summary (user-invoked).
+- `disable-model-invocation: true`: omit for model-invoked skills; set for user-invoked skills.
 
-- A **model-invoked** skill keeps a `description`, so the agent can fire it autonomously, and other skills can reach it. You can still type its name: model-invocation always _includes_ user reach; a description only ever adds agent discovery, never removes the human's. The description is the skill's top-level context pointer, forced to stay loaded at all times: permanent context load in exchange for discoverability. A model-invoked skill whose content is all reference is also one home for shared reference: another skill can invoke it, so reference needed by several skills lives in one place. Mechanics: omit `disable-model-invocation`, and write a model-facing description carrying the trigger branches (the pointer-writing rules in `SKILL.md` apply in full).
-- A **user-invoked** skill strips the description from the agent's reach: only the human typing its name can invoke it, and no other skill can. Zero context load, but it spends cognitive load: you are the index that must remember it exists. Mechanics: set `disable-model-invocation: true`; the `description` becomes human-facing: a one-line summary, trigger lists stripped.
+## Invocation choice
 
-Pick model-invocation only when the agent must reach the skill on its own, or another skill must. If it only ever fires by hand, make it user-invoked and pay no context load.
+- **Model-invoked** (omit `disable-model-invocation`): agent can activate autonomously and user can invoke directly. Description sits in context every turn (permanent context load). Use when the agent must discover the skill on its own or another skill relies on it.
+- **User-invoked** (`disable-model-invocation: true`): Antigravity omits the skill from `<skills>` (zero context load; spends human cognitive load). Use for explicit commands the user chooses to run.
 
-Shared reference that two user-invoked skills both need can live in neither: with no descriptions, neither can fire the other. Push it to a plain file outside the skill system: external reference any skill can point at.
+Shared reference needed by two user-invoked skills belongs in a plain file outside user-only skills, or inside a model-invoked skill.
 
-## Splitting by invocation
+## Cross-skill references
 
-The invocation cut of splitting (the sequence cut lives in `SKILL.md`): split off a model-invoked skill when you have a distinct leading word that should trigger it on its own (a trigger word you actually use in your prompts), or another skill must reach it. You pay context load for the new always-loaded description, so that independent reach has to be worth it.
+Antigravity has no `Skill` tool. Reference another skill by relative or absolute path to its `SKILL.md` and instruct the agent to load it with `read_file`.
 
-## Router skills
+## Splitting and routers
 
-When user-invoked skills multiply past what you can remember, that piled-up cognitive load is cured by a **router skill**: one user-invoked skill that names the others and when to reach for each, so the human has one skill to remember instead of many. It can only hint, never fire them: user-invoked skills have no description, so nothing but the human can reach them.
+Split off a new model-invoked skill only when a distinct leading word justifies its permanent context load. When user-invoked skills multiply past easy recall, add one user-invoked router skill that lists each skill and when to run it; it can guide the user, not auto-invoke user-only skills.

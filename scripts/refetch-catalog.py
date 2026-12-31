@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Refresh the model lists in your agent configs from the Nutaraline and GutsAI gateways.
+"""Refresh the model lists in your agent configs from the Nutaraline gateway.
 
-Downloads each gateway's live model list and rewrites the harness config files
+Downloads the gateway's live model list and rewrites the harness config files
 listed in catalog.md (opencode jsonc, pi/pig models.json),
 so you never have to ask an AI to update them by hand.
 
 Rules:
-- GutsAI entries with status != "ok" are omitted (they return 404 offline).
-- Fields the gateways do not provide (e.g. GutsAI context windows) fall back
+- Fields the gateway does not provide (e.g. context windows) fall back
   to the values already in the config file; per-model fields the script does
   not manage (e.g. pi "promptCache") are preserved as-is.
 - Provider blocks are updated in place; a provider absent from a config file
@@ -56,8 +55,8 @@ BACKUP_ROOT = HOME / ".local/state/refetch-catalog/backups"
 USER_AGENT = "curl/8.0"  # the gateways 403 the default python-urllib User-Agent
 
 REASONING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"]
-GUTSAI_DEFAULT_CONTEXT = 1_000_000  # matches the values hand-written in models.json
-GUTSAI_DEFAULT_OUTPUT = 32_000
+DEFAULT_CONTEXT_WINDOW = 1_000_000  # used when a gateway reports no context window
+DEFAULT_MAX_TOKENS = 32_000
 
 
 # --- output (from stable-scripts template) -----------------------------------
@@ -184,20 +183,11 @@ def write_atomic(path: Path, text: str, mode: int = 0o644) -> None:
         raise
 
 
-# --- gateways and normalized catalog models -----------------------------------
+# --- gateway and normalized catalog models -----------------------------------
 
-@dataclass
-class Gateway:
-    id: str
-    base_url: str
-    api_key_env: str
-    flavor: str  # key into NORMALIZERS
-
-
-GATEWAYS = [
-    Gateway("nutaraline", "https://nutaraline.co.uk/v1", "NUTARALINE_API_KEY", "nutaraline"),
-    Gateway("gutsai", "https://api.gutsai.id/v1", "GUTSAI_API_KEY", "gutsai"),
-]
+PROVIDER_ID = "nutaraline"
+BASE_URL = "https://nutaraline.co.uk/v1"
+API_KEY_ENV = "NUTARALINE_API_KEY"
 
 
 @dataclass
@@ -218,20 +208,6 @@ def _nested(obj: dict, *path):
             return None
         obj = obj[key]
     return obj
-
-
-def _pretty_name(model_id: str) -> str:
-    """GutsAI models carry no display name; derive one from the id."""
-    upper_words = {"gpt", "glm", "llm", "ai", "mcp"}
-    parts = []
-    for token in model_id.split("-"):
-        if token[:1].isdigit():
-            parts.append(token)
-        elif token in upper_words:
-            parts.append(token.upper())
-        else:
-            parts.append(token[:1].upper() + token[1:])
-    return " ".join(parts) or model_id
 
 
 def _normalize_nutaraline(raw: list[dict]) -> list[Model]:
@@ -255,28 +231,7 @@ def _normalize_nutaraline(raw: list[dict]) -> list[Model]:
     return models
 
 
-def _normalize_gutsai(raw: list[dict]) -> list[Model]:
-    models = []
-    for m in raw:
-        if m.get("status") != "ok":
-            continue  # offline entries 404 on request; excluded everywhere
-        modal = m.get("input_modalities") or ["text"]
-        models.append(
-            Model(
-                id=m["id"],
-                name=_pretty_name(m["id"]),
-                context=None,  # gutsai does not report context windows
-                output=None,
-                reasoning=bool(m.get("supports_reasoning")),
-                tools=True,  # gutsai does not report tool support; configs assume true
-                inputs=[x for x in modal if x in ("text", "image")] or ["text"],
-                efforts=[],
-            )
-        )
-    return models
 
-
-NORMALIZERS = {"nutaraline": _normalize_nutaraline, "gutsai": _normalize_gutsai}
 
 
 # --- merge helpers --------------------------------------------------------------
@@ -294,7 +249,7 @@ def _thinking_map(model: Model, existing: dict | None) -> dict:
         return {e: e for e in model.efforts}
     if existing and existing.get("thinkingLevelMap"):
         return existing["thinkingLevelMap"]
-    return {"xhigh": "xhigh", "max": "max"}  # gutsai convention used in models.json
+    return {"xhigh": "xhigh", "max": "max"}
 
 
 @dataclass
@@ -429,8 +384,8 @@ def _pi_model(model: Model, existing: dict) -> dict:
     entry: dict = {
         "id": model.id,
         "name": model.name,
-        "contextWindow": model.context or existing.get("contextWindow") or GUTSAI_DEFAULT_CONTEXT,
-        "maxTokens": model.output or existing.get("maxTokens") or GUTSAI_DEFAULT_OUTPUT,
+        "contextWindow": model.context or existing.get("contextWindow") or DEFAULT_CONTEXT_WINDOW,
+        "maxTokens": model.output or existing.get("maxTokens") or DEFAULT_MAX_TOKENS,
         "reasoning": model.reasoning,
         "input": model.inputs,
     }
@@ -491,14 +446,14 @@ def _read_targets(catalog_md: Path) -> list[tuple[str, Path, str]]:
 # --- fetch -------------------------------------------------------------------------------
 
 
-def _fetch_models(gateway: Gateway, timeout: float) -> list[Model]:
-    key = os.environ.get(gateway.api_key_env)
+def _fetch_models(timeout: float) -> list[Model]:
+    key = os.environ.get(API_KEY_ENV)
     if not key:
         raise ScriptError(
-            f"{gateway.api_key_env} is not set in this shell",
+            f"{API_KEY_ENV} is not set in this shell",
             hint="run: source ~/.config/agent-env.sh",
         )
-    url = f"{gateway.base_url}/models"
+    url = f"{BASE_URL}/models"
     req = urllib.request.Request(
         url, headers={"Authorization": f"Bearer {key}", "User-Agent": USER_AGENT}
     )
@@ -507,20 +462,20 @@ def _fetch_models(gateway: Gateway, timeout: float) -> list[Model]:
             payload = json.load(resp)
     except urllib.error.HTTPError as err:
         raise ScriptError(
-            f"{gateway.id}: the gateway answered with HTTP {err.code} ({url})",
+            f"{PROVIDER_ID}: the gateway answered with HTTP {err.code} ({url})",
             hint="check that the API key is still valid",
         ) from err
     except (urllib.error.URLError, TimeoutError, OSError) as err:
         raise ScriptError(
-            f"{gateway.id}: could not reach {url}: {err}",
+            f"{PROVIDER_ID}: could not reach {url}: {err}",
             hint="check the network, or raise the limit with --timeout",
         ) from err
     if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
         raise ScriptError(
-            f"{gateway.id}: {url} did not return a model list "
+            f"{PROVIDER_ID}: {url} did not return a model list "
             '(expected JSON with a "data" array)'
         )
-    return NORMALIZERS[gateway.flavor](payload["data"])
+    return _normalize_nutaraline(payload["data"])
 
 
 # --- the job --------------------------------------------------------------------------------
@@ -575,16 +530,14 @@ def work(args: argparse.Namespace) -> None:
             if not path.is_file():
                 raise ScriptError(f"{harness}: config file not found: {path}")
 
-    catalogs: dict[str, list[Model]] = {}
-    for gw in GATEWAYS:
-        with step(f"Download the model list from {gw.id}"):
-            catalogs[gw.id] = _fetch_models(gw, args.timeout)
-        if not catalogs[gw.id]:
-            raise ScriptError(
-                f"{gw.id} returned no models; stopped so your configs are not emptied"
-            )
-    for gw in GATEWAYS:
-        print(f"{gw.id}: {len(catalogs[gw.id])} models in its catalog")
+    with step(f"Download the model list from {PROVIDER_ID}"):
+        models = _fetch_models(args.timeout)
+    if not models:
+        raise ScriptError(
+            f"{PROVIDER_ID} returned no models; stopped so your configs are not emptied"
+        )
+    catalogs: dict[str, list[Model]] = {PROVIDER_ID: models}
+    print(f"{PROVIDER_ID}: {len(models)} models in its catalog")
 
     plans = []
     with step("Work out the new file contents (writes nothing)"):

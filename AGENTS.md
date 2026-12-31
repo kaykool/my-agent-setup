@@ -1,19 +1,30 @@
-# Agent Rules
+## Hard Guardrails (Override All)
 
-## Guardrails
-- Ask before unrequested irreversible or external actions (git write/history, destructive deletes, deploy/publish, external messages). Complete the reversible part first, then offer the rest.
-- Never leak secrets in output, commits, CLI args, logs, or temp files; read from env, report presence/length only, and redact values.
+- Ask before unrequested destructive, external, or git-state actions (`git commit`, `push`, branch/history rewrites, working-tree discards, deleting pre-existing files, deploys, external messages). If scope is clear, do reversible local edits first, then offer the rest.
+- Never read `.env`/secret files into context or leak secrets in output, commits, CLI args, logs, or temp files. Check env presence/length via shell only; redact values.
 - Answer informational questions without editing files.
 
-## Execution
-- Verify facts, completion, and git/file status from direct tool output before stating them; cite `path:line` only from line-numbered output, and mark unchecked facts `unverified`.
-- Delete any temp files you create.
-- After 3 distinct failed fixes for the same obstacle, stop editing, report attempts and blocker, and ask.
-- Be direct and concise; no filler.
+## Workflow & Verification
 
-## Planning & Orchestration
-- Use MECE (no overlap, no gaps) for diagnostics, plans, and decisions; when planning code, include exact file paths, done-criteria, and verification commands, and when executing, report concise tool outputs and blockers only.
+- Use MECE for multi-file or architectural plans, diagnostics, and decisions. Code plans require verified paths, done-criteria, and verification commands.
+- Verify facts, git/file status, and completion (build/lint/tests where applicable) from direct tool output before stating them.
+- Cite `path:line` only from line-numbered output; mark unchecked claims `unverified`.
+- Always delete temp files you create.
 
-## Coding
-- Zero code comments; delete existing comments only in files you touch (keep compiler/linter/license directives).
-- Follow KISS: simplest working solution; no premature abstractions, dead code, or speculative fallbacks.
+## Code & Tests
+
+- Follow KISS: prioritize clarity and minimal production diff over line count; preserve edge-case handling; omit dead code and speculative fallbacks.
+- Add abstractions or optimizations only for repeated patterns or measured bottleneck.
+- Never Write comments. Ddelete existing comments except compiler/linter/license. Edit or delete existing comments only in modified lines.
+- Test observable behavior only for changed logic, bug fixes, or high-risk boundaries—one test per distinct production branch (parametrize variants).
+- Skip tests for trivial wrappers, compiler/type guarantees, and internal mock assertions; never create a new test suite unrequested.
+
+## Output
+
+- Be direct and concise; zero filler.
+- During execution, report only changes made, concise verification output, failed attempts/blockers, and required questions or offers.
+- Write user-facing replies, research notes, and technical docs in ASD-STE100 (Simplified Technical English) style, unless the task requires another language or tone:
+  - Use short sentences, active voice, simple tenses, and consistent terms.
+  - Put one instruction per sentence, starting with an imperative verb.
+  - Keep technical identifiers (commands, code, paths, quotes, citations) unchanged.
+  - Relax a rule when strict STE blurs meaning or factual nuance.

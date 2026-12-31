@@ -1,38 +1,31 @@
 #!/usr/bin/env python3
 """harness-sync: refresh AI harness model lists and update harness binaries.
 
-Fetches the live model catalogs from the Nutaraline and GutsAI gateways and
-rewrites the model sections of opencode, pi and pig configs (agy
-auto-updates itself on start, so it is skipped). It also updates harness
-binaries via each harness's own updater whenever an update is pending
-(opencode via pacman, which may ask for your sudo password). After that it
-updates each harness's extensions (`pi|pig update --extensions`,
-`opencode plugin update`).
+Fetches the live model catalog from Nutaraline, rewrites opencode, pi and pig
+model configs, upgrades pending pi/pig binaries via self-update, and updates
+pi/pig extensions (`pi|pig update --extensions`). opencode binary and
+extensions are not managed.
 
-It speaks plainly: `Models are up to date.` or `Updated models in:
-opencode (+34).`, plus one line for programs. Rerun with -v for the
-full tables (versions, file paths, backup locations).
-
-Status output (steps, spinner, errors) goes to stderr; results go to stdout,
-so `harness-sync | other-tool` and `harness-sync > file` stay clean.
-
-Exit codes: 0 ok, 1 failure, 2 bad usage, 75 already running,
-124 timeout, 130 interrupted.
+Status output goes to stderr; results go to stdout.
+Exit codes: 0 ok, 1 failure, 2 usage, 75 locked, 124 timeout, 130 interrupted.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import difflib
 import fcntl
 import itertools
 import json
+import math
 import os
 import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -46,31 +39,54 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 PROG = Path(sys.argv[0]).stem or "script"
-DEFAULT_TIMEOUT = 60.0  # seconds per command; overridden by --timeout
-# Binary upgrades download and unpack releases, and `pacman -S` can run for
-# minutes. They get their own budget: killing an updater at --timeout could
-# leave pacman part-way through a transaction.
-UPDATE_TIMEOUT = 900.0
-
+DEFAULT_TIMEOUT, UPDATE_TIMEOUT = 60.0, 900.0
 EXIT_FAIL, EXIT_USAGE, EXIT_LOCKED, EXIT_TIMEOUT, EXIT_INTERRUPT = 1, 2, 75, 124, 130
-
-DRY_RUN = False
-VERBOSE = False
+DRY_RUN = VERBOSE = False
 
 HOME = Path.home()
 DEFAULT_CATALOG = HOME / "1DEV/notes/my-agent-setup/catalog.md"
 BACKUP_ROOT = HOME / ".local/state/harness-sync/backups"
-USER_AGENT = "curl/8.0"  # the gateways 403 the default python-urllib User-Agent
+USER_AGENT = "curl/8.0"
 
+PROVIDER_ID = "nutaraline"
+BASE_URL = "https://nutaraline.co.uk/v1"
+API_KEY_ENV = "NUTARALINE_API_KEY"
 REASONING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"]
-GUTSAI_DEFAULT_CONTEXT = 1_000_000  # matches the values hand-written in models.json
-GUTSAI_DEFAULT_OUTPUT = 32_000
+DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS = 1_000_000, 32_000
+NPM_PI_URL = "https://registry.npmjs.org/@earendil-works%2fpi-coding-agent/latest"
+PIG_URL = "https://github.com/Pi-in-Go/PiG/releases/latest/download/update.json"
 
-# --- output ----------------------------------------------------------------
-
+_OC_KNOWN = {
+    "name",
+    "limit",
+    "variants",
+    "modalities",
+    "tool_call",
+    "reasoning",
+    "options",
+    "capabilities",
+    "package",
+}
+_PI_KNOWN = {
+    "id",
+    "name",
+    "contextWindow",
+    "maxTokens",
+    "reasoning",
+    "input",
+    "thinkingLevelMap",
+}
 _TTY = sys.stderr.isatty() and os.environ.get("TERM") != "dumb"
 _COLOR = _TTY and "NO_COLOR" not in os.environ
-_LOCK = threading.Lock()  # serialises writes so the spinner never garbles a line
+_LOCK = threading.Lock()
+_CTRL_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1f\x7f]"
+)
+_JSONC_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+_COMMA_RE = re.compile(r'("(?:\\.|[^"\\])*")|,(\s*)(?=[}\]])')
+_ROW_RE = re.compile(r"^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*(?:\|\s*)$")
+_VER_RE = re.compile(r"^(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 
 
 def _paint(code: str, text: str) -> str:
@@ -82,115 +98,63 @@ BAD = _paint("31", "✗" if _TTY else "[fail]")
 
 
 def emit(text: str = "") -> None:
-    """Print one status line to stderr without colliding with the spinner."""
     with _LOCK:
         if _TTY:
             sys.stderr.write("\r\033[K")
         print(text, file=sys.stderr, flush=True)
 
 
-# OSC, CSI and other escape sequences, plus stray C0 controls. Newline and tab
-# survive so multi-line output still reads properly.
-_CONTROL = re.compile(
-    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
-    r"|\x1b\[[0-?]*[ -/]*[@-~]"
-    r"|\x1b[@-Z\\-_]"
-    r"|[\x00-\x08\x0b-\x1f\x7f]"
-)
-
-
-def _safe(text: str) -> str:
-    """Strip terminal control sequences from output this script did not write.
-
-    Harness updaters run third-party code and their output reaches this
-    terminal. A release note carrying an OSC sequence could otherwise
-    retitle the window or push text onto the clipboard.
-    """
-    return _CONTROL.sub("", text)
-
-
-class Spinner:
-    """Animated 'working' line on a terminal; silent when output is piped."""
-
-    FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-
-    def __init__(self, label: str) -> None:
-        self.label = label
-        self._start = time.monotonic()
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._spin, daemon=True)
-
-    def _spin(self) -> None:
-        for frame in itertools.cycle(self.FRAMES):
-            with _LOCK:
-                secs = time.monotonic() - self._start
-                sys.stderr.write(
-                    f"\r\033[K{_paint('36', frame)} {self.label} {secs:.0f}s"
-                )
-                sys.stderr.flush()
-            if self._stop.wait(0.1):
-                return
-
-    def __enter__(self) -> Spinner:
-        if _TTY:
-            self._thread.start()
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        if _TTY:
-            self._stop.set()
-            self._thread.join()
-            with _LOCK:
-                sys.stderr.write("\r\033[K")
-                sys.stderr.flush()
-
-
 @contextlib.contextmanager
 def step(label: str) -> Iterator[None]:
-    """Run a block under a spinner, then print exactly one result line."""
-    start = time.monotonic()
+    start, stop = time.monotonic(), threading.Event()
+
+    def spin() -> None:
+        for f in itertools.cycle("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"):
+            with _LOCK:
+                s = f"\r\033[K{_paint('36', f)} {label} {time.monotonic() - start:.0f}s"
+                sys.stderr.write(s)
+                sys.stderr.flush()
+            if stop.wait(0.1):
+                return
+
+    t = threading.Thread(target=spin, daemon=True)
+    if _TTY:
+        t.start()
     try:
-        with Spinner(label):
-            yield
+        yield
     except BaseException:
+        if _TTY:
+            stop.set()
+            t.join()
         emit(f"{BAD} {label} ({time.monotonic() - start:.1f}s)")
         raise
+    if _TTY:
+        stop.set()
+        t.join()
     emit(f"{OK} {label} ({time.monotonic() - start:.1f}s)")
 
 
-# --- errors ----------------------------------------------------------------
-
-
 class ScriptError(Exception):
-    """An expected failure: shown as a short message, never a traceback."""
-
     def __init__(
         self,
-        message: str,
+        msg: str,
         *,
         hint: str | None = None,
         code: int = EXIT_FAIL,
         detail: str | None = None,
     ) -> None:
-        super().__init__(message)
+        super().__init__(msg)
         self.hint, self.code, self.detail = hint, code, detail
 
 
 def require(*commands: str) -> None:
-    """Fail early and clearly if a needed program is not installed."""
-    missing = [c for c in commands if shutil.which(c) is None]
-    if missing:
+    if missing := [c for c in commands if shutil.which(c) is None]:
         raise ScriptError(
-            f"missing command: {', '.join(missing)}",
-            hint="install the package that provides it, using your package manager",
+            f"missing command: {', '.join(missing)}", hint="install it first"
         )
 
 
-# --- running commands ------------------------------------------------------
-
-
 def _kill_group(proc: subprocess.Popen[str]) -> None:
-    """Stop a child and everything it spawned: SIGTERM first, then SIGKILL."""
     for sig in (signal.SIGTERM, signal.SIGKILL):
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, sig)
@@ -202,105 +166,64 @@ def _kill_group(proc: subprocess.Popen[str]) -> None:
 
 
 def run(
-    cmd: Sequence[str | Path],
-    *,
-    timeout: float | None = None,
-    check: bool = True,
-    mutates: bool = False,
-    cwd: Path | None = None,
-    input: str | None = None,
+    cmd: Sequence[str | Path], *, timeout: float | None = None
 ) -> subprocess.CompletedProcess[str]:
-    """Run a command with captured output, a hard timeout and no shell.
-
-    mutates=True marks commands that change the system; --dry-run skips them.
-    """
     if not cmd:
         raise ScriptError("empty command sequence")
     argv = [str(c) for c in cmd]
-    timeout = DEFAULT_TIMEOUT if timeout is None else timeout
-    if mutates and DRY_RUN:
-        emit(f"{_paint('33', 'dry-run')} {shlex.join(argv)}")
-        return subprocess.CompletedProcess(argv, 0, "", "")
+    to = DEFAULT_TIMEOUT if timeout is None else timeout
     require(argv[0])
     try:
         proc = subprocess.Popen(
             argv,
-            cwd=cwd,
             text=True,
             errors="replace",
-            start_new_session=True,  # own process group, so a timeout can kill grandchildren
-            stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
     except OSError as err:
         raise ScriptError(f"cannot run {argv[0]}: {err.strerror}") from err
     try:
-        out, err_text = proc.communicate(input, timeout=timeout)
+        out, err_text = proc.communicate(timeout=to)
     except subprocess.TimeoutExpired:
         _kill_group(proc)
-        raise ScriptError(
-            f"timed out after {timeout:g}s: {shlex.join(argv)}",
-            code=EXIT_TIMEOUT,
-            hint="raise the limit with --timeout",
-        ) from None
+        msg = f"timed out after {to:g}s: {shlex.join(argv)}"
+        raise ScriptError(msg, code=EXIT_TIMEOUT, hint="raise with --timeout") from None
     except BaseException:
         _kill_group(proc)
         raise
-    if check and proc.returncode != 0:
-        diagnostic = (err_text.strip() or out.strip()).splitlines()
-        last = diagnostic[-1] if diagnostic else f"exit status {proc.returncode}"
-        detail = err_text.strip() or out.strip() or None
-        raise ScriptError(f"{argv[0]} failed: {last}", detail=detail)
     return subprocess.CompletedProcess(argv, proc.returncode, out, err_text)
 
 
 def run_interactive(
-    cmd: Sequence[str | Path],
-    *,
-    timeout: float | None = None,
-    mutates: bool = False,
-    label: str | None = None,
+    cmd: Sequence[str | Path], *, label: str, timeout: float = UPDATE_TIMEOUT
 ) -> None:
-    """Run a command that needs the terminal (sudo password, package-manager prompts).
-
-    Do not wrap this in step(): the spinner would fight the prompt. `label` is
-    printed first, so the command's own output is clearly attributed.
-    """
-    if not cmd:
-        raise ScriptError("empty command sequence")
     argv = [str(c) for c in cmd]
-    timeout = DEFAULT_TIMEOUT if timeout is None else timeout
-    if mutates and DRY_RUN:
+    if DRY_RUN:
         emit(f"{_paint('33', 'dry-run')} {shlex.join(argv)}")
         return
     require(argv[0])
-    if label:
-        emit(f"{_paint('36', '->')} {label}")
+    emit(f"{_paint('36', '->')} {label}")
     try:
-        status = subprocess.run(argv, timeout=timeout, check=False).returncode
+        rc = subprocess.run(argv, timeout=timeout, check=False).returncode
     except subprocess.TimeoutExpired:
-        raise ScriptError(
-            f"timed out after {timeout:g}s: {shlex.join(argv)}",
-            code=EXIT_TIMEOUT,
-            hint="raise the limit with --timeout",
-        ) from None
+        msg = f"timed out after {timeout:g}s: {shlex.join(argv)}"
+        raise ScriptError(msg, code=EXIT_TIMEOUT, hint="raise with --timeout") from None
     except OSError as err:
         raise ScriptError(f"cannot run {argv[0]}: {err.strerror}") from err
-    if status != 0:
-        raise ScriptError(f"{argv[0]} exited with status {status}")
-
-
-# --- safe file handling ----------------------------------------------------
+    if rc != 0:
+        raise ScriptError(f"{argv[0]} exited with status {rc}")
 
 
 @contextlib.contextmanager
 def single_instance(name: str = PROG) -> Iterator[None]:
-    """Refuse to run twice at once. The lock dies with the process, even on a crash."""
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    base = Path(runtime) if runtime else Path(tempfile.gettempdir())
-    lock_name = f"{name}.lock" if runtime else f"{name}-{os.getuid()}.lock"
-    fd = os.open(base / lock_name, os.O_CREAT | os.O_RDWR, 0o600)
+    rt = os.environ.get("XDG_RUNTIME_DIR", "")
+    use_rt = bool(rt) and Path(rt).is_dir()
+    base = Path(rt) if use_rt else Path(tempfile.gettempdir())
+    lock = f"{name}.lock" if use_rt else f"{name}-{os.getuid()}.lock"
+    fd = os.open(base / lock, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -311,11 +234,12 @@ def single_instance(name: str = PROG) -> Iterator[None]:
         os.close(fd)
 
 
-def write_atomic(path: Path, text: str, mode: int = 0o644) -> None:
-    """Write via a temp file + rename, so readers never see a half-written file."""
+def write_atomic(path: Path, text: str, mode: int | None = None) -> None:
     if DRY_RUN:
         emit(f"{_paint('33', 'dry-run')} write {path}")
         return
+    if mode is None:
+        mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
@@ -331,24 +255,7 @@ def write_atomic(path: Path, text: str, mode: int = 0o644) -> None:
         raise
 
 
-# --- gateways and normalized catalog models ----------------------------------
-
-
-@dataclass
-class Gateway:
-    id: str
-    base_url: str
-    api_key_env: str
-    flavor: str  # key into NORMALIZERS
-
-
-GATEWAYS = [
-    Gateway("nutaraline", "https://nutaraline.co.uk/v1", "NUTARALINE_API_KEY", "nutaraline"),
-    Gateway("gutsai", "https://api.gutsai.id/v1", "GUTSAI_API_KEY", "gutsai"),
-]
-
-
-@dataclass
+@dataclass(slots=True)
 class Model:
     id: str
     name: str
@@ -358,149 +265,10 @@ class Model:
     tools: bool = False
     inputs: list[str] = field(default_factory=lambda: ["text"])
     efforts: list[str] = field(default_factory=list)
-    free: bool = False  # costs nothing: used to pick the default model
+    free: bool = False
 
 
-def _nested(obj: dict, *path: str) -> object:
-    for key in path:
-        if not isinstance(obj, dict) or key not in obj:
-            return None
-        obj = obj[key]
-    return obj
-
-
-def _pretty_name(model_id: str) -> str:
-    """GutsAI models carry no display name; derive one from the id."""
-    upper_words = {"gpt", "glm", "llm", "ai", "mcp"}
-    parts = []
-    for token in model_id.split("-"):
-        if token[:1].isdigit():
-            parts.append(token)
-        elif token in upper_words:
-            parts.append(token.upper())
-        else:
-            parts.append(token[:1].upper() + token[1:])
-    return " ".join(parts) or model_id
-
-
-def _normalize_nutaraline(raw: list[dict]) -> list[Model]:
-    models = []
-    for m in raw:
-        caps = m.get("caps") or {}
-        raw_efforts = _nested(m, "reasoning", "supported_efforts")
-        efforts = list(raw_efforts) if isinstance(raw_efforts, list) else []
-        modal = (m.get("architecture") or {}).get("input_modalities") or ["text"]
-        context = caps.get("contextWindow") or _nested(m, "top_provider", "context_length")
-        output = caps.get("maxOutput") or _nested(m, "top_provider", "max_completion_tokens")
-        pricing = m.get("pricing") or {}
-        free = bool(pricing.get("free")) or (pricing.get("discount_percent") or 0) >= 100
-        models.append(
-            Model(
-                id=m["id"],
-                name=m.get("name") or m["id"],
-                context=context if isinstance(context, int) else None,
-                output=output if isinstance(output, int) else None,
-                reasoning=bool(caps.get("reasoning")),
-                tools=bool(caps.get("tools", True)),
-                inputs=[x for x in modal if x in ("text", "image")] or ["text"],
-                efforts=[str(e) for e in efforts],
-                free=free,
-            )
-        )
-    return models
-
-
-def _normalize_gutsai(raw: list[dict]) -> list[Model]:
-    models = []
-    for m in raw:
-        if m.get("status") != "ok":
-            continue  # offline entries 404 on request; excluded everywhere
-        modal = m.get("input_modalities") or ["text"]
-        models.append(
-            Model(
-                id=m["id"],
-                name=_pretty_name(m["id"]),
-                context=None,  # gutsai does not report context windows
-                output=None,
-                reasoning=bool(m.get("supports_reasoning")),
-                tools=True,  # gutsai does not report tool support; configs assume true
-                inputs=[x for x in modal if x in ("text", "image")] or ["text"],
-                efforts=[],
-                # price_per_1m 0 means free; the image model also reports
-                # price_per_image, so it is not a free text model.
-                free=m.get("price_per_1m") == 0 and m.get("price_per_image") is None,
-            )
-        )
-    return models
-
-
-NORMALIZERS = {"nutaraline": _normalize_nutaraline, "gutsai": _normalize_gutsai}
-
-
-def _http_json(url: str, timeout: float, desc: str, api_key: str | None = None) -> object:
-    """Download a JSON document with a hard timeout. Failures raise ScriptError."""
-    headers = {"User-Agent": USER_AGENT}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.load(resp)
-    except urllib.error.HTTPError as err:
-        if err.code >= 500:
-            hint = "the gateway itself is failing, nothing to fix on your machine"
-        elif err.code in (401, 403):
-            hint = "its API key looks rejected; check ~/.config/agent-env.sh"
-        else:
-            hint = "rerun with -v to see the response body"
-        raise ScriptError(
-            f"could not download {desc}: HTTP {err.code}", hint=hint,
-            detail=f"{url} answered HTTP {err.code}",
-        ) from err
-    except (urllib.error.URLError, TimeoutError, OSError) as err:
-        raise ScriptError(
-            f"could not download {desc}",
-            hint="check the internet connection and rerun",
-            detail=str(err),
-        ) from err
-
-
-def _fetch_models(gateway: Gateway, timeout: float) -> list[Model]:
-    key = os.environ.get(gateway.api_key_env)
-    if not key:
-        raise ScriptError(
-            f"{gateway.api_key_env} is not set",
-            hint="add it to ~/.config/agent-env.sh and rerun",
-        )
-    payload = _http_json(f"{gateway.base_url}/models", timeout, f"{gateway.id} model list", api_key=key)
-    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-        raise ScriptError(
-            f"{gateway.id} sent something unexpected",
-            detail='expected a JSON document with a "data" list',
-        )
-    return NORMALIZERS[gateway.flavor](payload["data"])
-
-
-# --- merge helpers -----------------------------------------------------------
-
-
-def _kept(existing: dict, known: set[str]) -> dict:
-    """Fields we do not manage (e.g. pi promptCache) survive regeneration."""
-    return {k: v for k, v in existing.items() if k not in known}
-
-
-def _thinking_map(model: Model, existing: dict | None) -> dict:
-    """Map harness reasoning levels onto the efforts the gateway supports."""
-    if len(model.efforts) == 1:
-        return {lvl: model.efforts[0] for lvl in REASONING_LEVELS}
-    if model.efforts:
-        return {e: e for e in model.efforts}
-    if existing and existing.get("thinkingLevelMap"):
-        return existing["thinkingLevelMap"]
-    return {"xhigh": "xhigh", "max": "max"}  # gutsai convention used in models.json
-
-
-@dataclass
+@dataclass(slots=True)
 class Plan:
     harness: str
     path: Path
@@ -509,671 +277,737 @@ class Plan:
     old_text: str
     added: int
     removed: int
-    note: str = ""
     added_ids: list[str] = field(default_factory=list)
     removed_ids: list[str] = field(default_factory=list)
 
 
-# --- provider defaults for blocks missing from a config file -------------------
+@dataclass(slots=True)
+class BinaryStatus:
+    harness: str
+    current: str
+    latest: str
+    update: bool
+    note: str = ""
 
-_OPENCODE_NPM = "@ai-sdk/openai-compatible"  # SDK package for OpenAI-compatible gateways
+
+def _pos_int(v: object) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
 
 
-def _new_opencode_provider(prov_id: str) -> dict:
-    base = {
-        "nutaraline": "https://nutaraline.co.uk/v1",
-        "gutsai": "https://api.gutsai.id/v1",
-    }[prov_id]
-    names = {"nutaraline": "Nutaraline", "gutsai": "GutsAI"}
-    return {
-        "name": names[prov_id],
-        "env": [f"{prov_id.upper()}_API_KEY"],
-        "settings": {"baseURL": base},
-        "models": {},
-        "npm": _OPENCODE_NPM,
+def _as_dict(v: object) -> dict:
+    return v if isinstance(v, dict) else {}
+
+
+def _http_json(
+    url: str, timeout: float, desc: str, api_key: str | None = None
+) -> object:
+    hdrs = {
+        "User-Agent": USER_AGENT,
+        **({"Authorization": f"Bearer {api_key}"} if api_key else {}),
     }
+    try:
+        req = urllib.request.Request(url, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as err:
+        body = ""
+        with contextlib.suppress(OSError):
+            body = err.read(1024).decode("utf-8", "replace").strip()
+        with contextlib.suppress(OSError):
+            err.close()
+        hint = "rerun with -v to see the response body"
+        if err.code >= 500:
+            hint = "the gateway itself is failing, nothing to fix on your machine"
+        elif err.code in (401, 403):
+            hint = "its API key looks rejected; check ~/.config/agent-env.sh"
+        detail = f"{url} answered HTTP {err.code}" + (f"\n{body}" if body else "")
+        raise ScriptError(
+            f"could not download {desc}: HTTP {err.code}", hint=hint, detail=detail
+        ) from err
+    except json.JSONDecodeError as err:
+        raise ScriptError(f"{desc} returned invalid JSON", detail=str(err)) from err
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        raise ScriptError(
+            f"could not download {desc}",
+            hint="check the internet connection",
+            detail=str(err),
+        ) from err
 
 
-def _new_pi_provider(prov_id: str) -> dict:
-    meta = {
-        "nutaraline": ("Nutaraline", "https://nutaraline.co.uk/v1", "${NUTARALINE_API_KEY}"),
-        "gutsai": ("GutsAI", "https://api.gutsai.id/v1", "${GUTSAI_API_KEY}"),
-    }[prov_id]
-    return {
-        "name": meta[0],
-        "baseUrl": meta[1],
-        "apiKey": meta[2],
-        "api": "openai-completions",
-        "models": [],
-    }
+def _normalize_nutaraline(raw: list[object]) -> list[Model]:
+    models, seen = [], set()
+    for m in raw:
+        if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m["id"]:
+            raise ScriptError(f"{PROVIDER_ID} sent an invalid model entry")
+        mid = m["id"]
+        if mid in seen:
+            continue
+        seen.add(mid)
+        caps, arch = _as_dict(m.get("caps")), _as_dict(m.get("architecture"))
+        top, pr = _as_dict(m.get("top_provider")), _as_dict(m.get("pricing"))
+        eff, mod = (
+            _as_dict(m.get("reasoning")).get("supported_efforts"),
+            arch.get("input_modalities"),
+        )
+        disc, nm = pr.get("discount_percent"), m.get("name")
+        is_num = isinstance(disc, (int, float)) and not isinstance(disc, bool)
+        models.append(
+            Model(
+                id=mid,
+                name=nm if isinstance(nm, str) and nm else mid,
+                context=_pos_int(caps.get("contextWindow"))
+                or _pos_int(top.get("context_length")),
+                output=_pos_int(caps.get("maxOutput"))
+                or _pos_int(top.get("max_completion_tokens")),
+                reasoning=bool(caps.get("reasoning")),
+                tools=bool(caps.get("tools", True)),
+                inputs=(
+                    [x for x in mod if x in ("text", "image")]
+                    if isinstance(mod, list)
+                    else []
+                )
+                or ["text"],
+                efforts=[str(e) for e in eff] if isinstance(eff, list) else [],
+                free=bool(pr.get("free")) or (is_num and disc >= 100),
+            )
+        )
+    return models
 
 
-# --- jsonc (opencode) ----------------------------------------------------------
-
-
-# Model keys the script manages. v1-only "capabilities" and "package" are
-# dropped; v2 uses modalities/tool_call/reasoning and "npm".
-_OPENCODE_KNOWN = {
-    "name",
-    "limit",
-    "variants",
-    "modalities",
-    "tool_call",
-    "reasoning",
-    "options",
-    "capabilities",
-    "package",
-}
-
-
-def _drop_trailing_comma(out: list[str]) -> None:
-    """Remove the last non-space element if it is a comma (JSONC allows trailing)."""
-    j = len(out) - 1
-    while j >= 0 and out[j] in " \t\r\n":
-        j -= 1
-    if j >= 0 and out[j] == ",":
-        del out[j]
+def _fetch_models(timeout: float, api_key: str) -> list[Model]:
+    payload = _http_json(
+        f"{BASE_URL}/models", timeout, f"{PROVIDER_ID} model list", api_key=api_key
+    )
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        raise ScriptError(
+            f"{PROVIDER_ID} sent something unexpected", detail='expected a "data" list'
+        )
+    if not (models := _normalize_nutaraline(payload["data"])):
+        raise ScriptError(
+            f"{PROVIDER_ID} sent an empty list; stopped so none of your files are emptied"
+        )
+    return models
 
 
 def strip_jsonc(text: str) -> str:
-    """Remove // and /* */ comments and trailing commas outside strings."""
-    out: list[str] = []
-    i, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        if c == '"':
-            j = i + 1
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                    continue
-                if text[j] == '"':
-                    j += 1
-                    break
-                j += 1
-            out.append(text[i:j])
-            i = j
-        elif c == "/" and i + 1 < n and text[i + 1] == "/":
-            nl = text.find("\n", i)
-            if nl == -1:
-                break
-            i = nl
-        elif c == "/" and i + 1 < n and text[i + 1] == "*":
-            end = text.find("*/", i + 2)
-            i = n if end == -1 else end + 2
-        else:
-            if c in "}]":
-                _drop_trailing_comma(out)
-            out.append(c)
-            i += 1
-    return "".join(out)
+    def sub_c(m: re.Match[str]) -> str:
+        s = m.group(0)
+        return s if s[0] == '"' else (" " if s.startswith("/*") else "")
+
+    clean = _JSONC_RE.sub(sub_c, text)
+    return _COMMA_RE.sub(lambda m: m.group(1) if m.group(1) else m.group(2), clean)
 
 
-def _opencode_model(model: Model, existing: dict) -> dict:
-    """opencode v2 model entry: variants stay a list of {id, settings} objects
-    (opencode v2.0.27 drops the whole provider given the object form)."""
-    entry: dict = {"name": model.name}
-    limit = existing.get("limit") or {}
-    ctx = model.context or limit.get("context")
-    out = model.output or limit.get("output")
-    if ctx or out:
-        entry["limit"] = {k: v for k, v in (("context", ctx), ("output", out)) if v}
-    if model.efforts:
-        entry["variants"] = [
-            {"id": e, "settings": {"reasoningEffort": e}} for e in model.efforts
-        ]
-    entry["reasoning"] = model.reasoning
-    entry["tool_call"] = model.tools
-    entry["modalities"] = {"input": model.inputs, "output": ["text"]}
-    entry.update(_kept(existing, _OPENCODE_KNOWN))
-    return entry
-
-
-def _opencode_update(
-    data: dict, catalog: dict[str, list[Model]]
-) -> tuple[dict, int, int, list[str], list[str], list[str]]:
-    providers = data.setdefault("providers", {})
-    added = removed = 0
-    created: list[str] = []
-    added_ids: list[str] = []
-    removed_ids: list[str] = []
-    for prov_id, models in catalog.items():
-        block = providers.get(prov_id)
-        if block is None:
-            block = _new_opencode_provider(prov_id)
-            providers[prov_id] = block
-            created.append(prov_id)
-        entries = block.setdefault("models", {})
-        old_ids = set(entries)
-        want_ids = {m.id for m in models}
-        for m in models:
-            entries[m.id] = _opencode_model(m, entries.get(m.id, {}))
-        for stale in sorted(old_ids - want_ids):
-            del entries[stale]
-        added += len(want_ids - old_ids)
-        removed += len(old_ids - want_ids)
-        added_ids.extend(f"{prov_id}/{m}" for m in sorted(want_ids - old_ids))
-        removed_ids.extend(f"{prov_id}/{m}" for m in sorted(old_ids - want_ids))
-    return data, added, removed, created, added_ids, removed_ids
-
-
-def _serialize_json(data: dict) -> str:
+def _dump_json(data: dict) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
-# --- pi-models (pi, pig) -------------------------------------------------------
+def _load_json_dict(
+    text: str, harness: str, path: Path, *, jsonc: bool = False
+) -> dict:
+    backup = f"{BACKUP_ROOT} (named {harness}-{path.name})"
+    if not text.strip():
+        raise ScriptError(
+            f"{harness} settings file is empty: {path}",
+            hint=f"restore a copy from {backup}",
+        )
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as err:
+        if not jsonc:
+            raise ScriptError(
+                f"{harness} settings file does not parse: {err}",
+                hint=f"fix or restore from {backup}",
+            ) from err
+        try:
+            data = json.loads(strip_jsonc(text))
+        except json.JSONDecodeError as err2:
+            raise ScriptError(
+                f"{harness} settings file does not parse: {err2}",
+                hint=f"fix or restore from {backup}",
+            ) from err2
+    if not isinstance(data, dict):
+        raise ScriptError(
+            f"{harness} settings file must be a JSON object",
+            hint=f"restore from {backup}",
+        )
+    return data
 
-_PI_KNOWN = {"id", "name", "contextWindow", "maxTokens", "reasoning", "input", "thinkingLevelMap"}
 
-
-def _pi_model(model: Model, existing: dict) -> dict:
-    entry: dict = {
-        "id": model.id,
-        "name": model.name,
-        "contextWindow": model.context or existing.get("contextWindow") or GUTSAI_DEFAULT_CONTEXT,
-        "maxTokens": model.output or existing.get("maxTokens") or GUTSAI_DEFAULT_OUTPUT,
-        "reasoning": model.reasoning,
-        "input": model.inputs,
-    }
-    if model.reasoning:
-        entry["thinkingLevelMap"] = _thinking_map(model, existing)
-    entry.update(_kept(existing, _PI_KNOWN))
+def _opencode_model(m: Model, existing: dict) -> dict:
+    entry: dict = {"name": m.name}
+    lim = _as_dict(existing.get("limit"))
+    ctx, out = m.context or lim.get("context"), m.output or lim.get("output")
+    if ctx or out:
+        entry["limit"] = {k: v for k, v in (("context", ctx), ("output", out)) if v}
+    if m.efforts:
+        entry["variants"] = [
+            {"id": e, "settings": {"reasoningEffort": e}} for e in m.efforts
+        ]
+    entry.update(
+        reasoning=m.reasoning,
+        tool_call=m.tools,
+        modalities={"input": m.inputs, "output": ["text"]},
+    )
+    entry.update({k: v for k, v in existing.items() if k not in _OC_KNOWN})
     return entry
 
 
-def _pi_update(
-    data: dict, catalog: dict[str, list[Model]]
-) -> tuple[dict, int, int, list[str], list[str], list[str]]:
+def _pi_model(m: Model, existing: dict) -> dict:
+    entry: dict = {
+        "id": m.id,
+        "name": m.name,
+        "contextWindow": m.context
+        or existing.get("contextWindow")
+        or DEFAULT_CONTEXT_WINDOW,
+        "maxTokens": m.output or existing.get("maxTokens") or DEFAULT_MAX_TOKENS,
+        "reasoning": m.reasoning,
+        "input": m.inputs,
+    }
+    if m.reasoning:
+        prev = existing.get("thinkingLevelMap")
+        if len(m.efforts) == 1:
+            tmap = {lvl: m.efforts[0] for lvl in REASONING_LEVELS}
+        elif m.efforts:
+            tmap = {e: e for e in m.efforts}
+        else:
+            tmap = (
+                prev
+                if isinstance(prev, dict) and prev
+                else {"xhigh": "xhigh", "max": "max"}
+            )
+        entry["thinkingLevelMap"] = tmap
+    entry.update({k: v for k, v in existing.items() if k not in _PI_KNOWN})
+    return entry
+
+
+def _update_models(
+    data: dict, models: list[Model], harness: str, path: Path, fmt: str
+) -> tuple[dict, int, int, list[str], list[str]]:
+    is_oc = fmt == "opencode-jsonc"
     providers = data.setdefault("providers", {})
-    added = removed = 0
-    created: list[str] = []
-    added_ids: list[str] = []
-    removed_ids: list[str] = []
-    for prov_id, models in catalog.items():
-        block = providers.get(prov_id)
-        if block is None:
-            block = _new_pi_provider(prov_id)
-            providers[prov_id] = block
-            created.append(prov_id)
-        entries = block.get("models") or []
-        old_by_id = {e.get("id"): e for e in entries}
-        want = {m.id: m for m in models}
-        block["models"] = [_pi_model(m, old_by_id.get(m.id, {})) for m in models]
-        added += len(want.keys() - old_by_id.keys())
-        removed += len(old_by_id.keys() - want.keys())
-        added_ids.extend(f"{prov_id}/{m}" for m in sorted(want.keys() - old_by_id.keys()))
-        removed_ids.extend(f"{prov_id}/{m}" for m in sorted(old_by_id.keys() - want.keys()))
-    return data, added, removed, created, added_ids, removed_ids
-
-
-def _model_ref_alive(ref: str, avail: dict[str, set[str]]) -> bool:
-    """Check an enabledModels entry of the form "provider/id"."""
-    if "/" not in ref:
-        return False
-    prov, mid = ref.split("/", 1)
-    return mid in avail.get(prov, set())
+    if not isinstance(providers, dict):
+        raise ScriptError(f"{harness} {path.name}: 'providers' must be an object")
+    block = providers.get(PROVIDER_ID)
+    if block is None:
+        block = providers[PROVIDER_ID] = (
+            {
+                "name": "Nutaraline",
+                "env": [API_KEY_ENV],
+                "settings": {"baseURL": BASE_URL},
+                "models": {},
+                "npm": "@ai-sdk/openai-compatible",
+            }
+            if is_oc
+            else {
+                "name": "Nutaraline",
+                "baseUrl": BASE_URL,
+                "apiKey": f"${{{API_KEY_ENV}}}",
+                "api": "openai-completions",
+                "models": [],
+            }
+        )
+        emit(f"note: {PROVIDER_ID} was not in {path.name}; added it")
+    elif not isinstance(block, dict):
+        raise ScriptError(
+            f"{harness} {path.name}: provider '{PROVIDER_ID}' must be an object"
+        )
+    kind = dict if is_oc else list
+    entries = block.get("models")
+    if entries is None:
+        entries = block["models"] = kind()
+    elif not isinstance(entries, kind):
+        raise ScriptError(
+            f"{harness} {path.name}: '{PROVIDER_ID}.models' must be a {kind.__name__}"
+        )
+    want = {m.id for m in models}
+    if isinstance(entries, dict):
+        old_ids = set(entries)
+        for m in models:
+            entries[m.id] = _opencode_model(m, _as_dict(entries.get(m.id)))
+        for stale in sorted(old_ids - want):
+            del entries[stale]
+    else:
+        by_id = {
+            e["id"]: e
+            for e in entries
+            if isinstance(e, dict) and isinstance(e.get("id"), str)
+        }
+        old_ids = set(by_id)
+        block["models"] = [_pi_model(m, by_id.get(m.id, {})) for m in models]
+    adds = [f"{PROVIDER_ID}/{mid}" for mid in sorted(want - old_ids)]
+    rems = [f"{PROVIDER_ID}/{mid}" for mid in sorted(old_ids - want)]
+    return data, len(adds), len(rems), adds, rems
 
 
 def _fix_pi_settings(
     harness: str,
     settings_text: str,
     models_data: dict,
-    managed: set[str],
     free: Sequence[tuple[str, str]] = (),
 ) -> tuple[str | None, list[str]]:
-    """Prune outdated enabledModels and repair a dangling defaultModel.
-
-    Only providers in `managed` (the refreshed gateways) are touched; refs to
-    built-in providers such as anthropic are not in models.json and must stay.
-
-    When `free` (ordered (provider, id) pairs) is not empty, the default is
-    forced to a free model: the current one if it is free, else the first.
-
-    Returns (new_text or None when unchanged, notes).
-    """
     try:
         settings = json.loads(settings_text)
     except json.JSONDecodeError as err:
         raise ScriptError(f"{harness} settings file does not parse: {err}") from err
-    providers = models_data.get("providers") or {}
-    order: dict[str, list[str]] = {}
-    for prov_id, block in providers.items():
-        order[prov_id] = [m.get("id") for m in (block.get("models") or []) if m.get("id")]
-    avail = {prov: set(ids) for prov, ids in order.items()}
-    notes: list[str] = []
-    changed = False
+    if not isinstance(settings, dict):
+        raise ScriptError(f"{harness} settings file must be a JSON object")
 
-    enabled = settings.get("enabledModels")
-    if isinstance(enabled, list):
-        kept = [
-            m for m in enabled
-            if not (isinstance(m, str) and m.split("/", 1)[0] in managed)
-            or _model_ref_alive(m, avail)
+    order = {
+        pid: [
+            m["id"]
+            for m in (_as_dict(blk).get("models") or [])
+            if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]
         ]
-        dropped = [m for m in enabled if m not in kept]
-        if dropped:
-            settings["enabledModels"] = kept
-            changed = True
-            notes.append(f"removed {len(dropped)} outdated models: {', '.join(str(m) for m in dropped)}")
+        for pid, blk in _as_dict(models_data.get("providers")).items()
+    }
+    avail = {pid: set(ids) for pid, ids in order.items()}
+    notes, changed = [], False
 
-    prov = settings.get("defaultProvider")
-    model = settings.get("defaultModel")
-    mid_now = model.split("/", 1)[1] if isinstance(model, str) and "/" in model else model
-    if free:
-        if (prov, mid_now) not in free:
-            new_prov, new_mid = free[0]
-            settings["defaultProvider"], settings["defaultModel"] = new_prov, new_mid
-            notes.append(f"default {prov}/{model} is not free; switched to {new_prov}/{new_mid}")
-            changed = True
-    elif isinstance(prov, str) and isinstance(model, str) and prov in managed:
-        mid = model.split("/", 1)[1] if "/" in model else model
-        if mid not in avail.get(prov, set()):
-            ids = order.get(prov, [])
-            if not ids:
-                fallback_prov = next((p for p, lst in order.items() if lst), None)
-                if fallback_prov is None:
-                    raise ScriptError("no models left to choose a default from")
-                settings["defaultProvider"] = fallback_prov
-                settings["defaultModel"] = order[fallback_prov][0]
-                notes.append(
-                    f"default {prov}/{model} is gone; "
-                    f"switched to {fallback_prov}/{order[fallback_prov][0]}"
-                )
+    if isinstance(enabled := settings.get("enabledModels"), list):
+        kept, dropped = [], []
+        for m in enabled:
+            if isinstance(m, str) and m.split("/", 1)[0] == PROVIDER_ID:
+                prov, mid = m.split("/", 1) if "/" in m else (m, "")
+                (kept if mid in avail.get(prov, set()) else dropped).append(m)
             else:
-                settings["defaultModel"] = ids[0]
-                notes.append(f"default {prov}/{model} is gone; switched to {prov}/{ids[0]}")
-            changed = True
+                kept.append(m)
+        if dropped:
+            settings["enabledModels"], changed = kept, True
+            notes.append(
+                f"removed {len(dropped)} outdated models: {', '.join(dropped)}"
+            )
 
-    if not changed:
-        return None, []
-    return _serialize_json(settings), notes
-
-
-# --- targets from catalog.md -----------------------------------------------------
-
-
-_ROW_RE = re.compile(r"^\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*(?:\|\s*)$")
-
-
-def _expand_path(raw: str) -> Path:
-    text = raw.strip().strip('"')
-
-    def sub(m: re.Match) -> str:
-        return os.environ.get(m.group(1)) or os.path.expandvars(m.group(2))
-
-    text = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}", sub, text)
-    return Path(os.path.expandvars(text)).expanduser()
+    prov, model = settings.get("defaultProvider"), settings.get("defaultModel")
+    mid_now = (
+        model.split("/", 1)[1] if isinstance(model, str) and "/" in model else model
+    )
+    cur = (
+        f"{prov}/{model}"
+        if isinstance(prov, str) and isinstance(model, str)
+        else "unset"
+    )
+    new_pair: tuple[str, str] | None = None
+    reason = ""
+    if free:
+        if (prov, mid_now) not in set(free):
+            new_pair, reason = free[0], "not free"
+    elif (
+        isinstance(prov, str)
+        and isinstance(model, str)
+        and prov == PROVIDER_ID
+        and mid_now not in avail.get(prov, set())
+    ):
+        ids = order.get(prov, [])
+        new_pair = (
+            (prov, ids[0])
+            if ids
+            else next(((p, lst[0]) for p, lst in order.items() if lst), None)
+        )
+        if new_pair is None:
+            raise ScriptError("no models left to choose a default from")
+        reason = "gone"
+    if new_pair:
+        settings["defaultProvider"], settings["defaultModel"] = new_pair
+        notes.append(
+            f"default {cur} is {reason}; switched to {new_pair[0]}/{new_pair[1]}"
+        )
+        changed = True
+    return (_dump_json(settings), notes) if changed else (None, [])
 
 
 def _read_targets(catalog_md: Path) -> list[tuple[str, Path, str]]:
     targets: list[tuple[str, Path, str]] = []
     for line in catalog_md.read_text(encoding="utf-8").splitlines():
-        if line.lstrip().startswith("#"):
-            continue
-        m = _ROW_RE.match(line)
-        if not m:
+        if line.lstrip().startswith("#") or not (m := _ROW_RE.match(line)):
             continue
         harness, path_raw, fmt = (g.strip() for g in m.groups())
-        if harness in ("harness",) or harness.startswith("-"):
-            continue
-        target = (harness, _expand_path(path_raw), fmt)
-        if target not in targets:
-            targets.append(target)
+        if harness != "harness" and not harness.startswith("-"):
+            exp = re.sub(
+                r"\$\{([A-Za-z_][A-Za-z0-9_]*):-([^}]*)\}",
+                lambda g: os.environ.get(g.group(1)) or os.path.expandvars(g.group(2)),
+                path_raw.strip('"'),
+            )
+            target = (harness, Path(os.path.expandvars(exp)).expanduser(), fmt)
+            if target not in targets:
+                targets.append(target)
     return targets
 
 
-# --- binary version checks -------------------------------------------------------
+def _version_key(
+    ver: str,
+) -> tuple[tuple[int, ...], int, tuple[tuple[int, int | str], ...]] | None:
+    if not (m := _VER_RE.match(ver.strip().lstrip("v"))):
+        return None
+    pre = m.group(2)
+    pre_toks = (
+        tuple((0, int(t)) if t.isdigit() else (1, t) for t in pre.split("."))
+        if pre
+        else ()
+    )
+    return (tuple(int(x) for x in m.group(1).split(".")), 0 if pre else 1, pre_toks)
 
 
-@dataclass
-class BinaryStatus:
-    harness: str
-    current: str
-    latest: str  # "" when the latest version cannot be checked
-    update: bool  # True when an update is available
-    note: str = ""
+def _is_newer(latest: str, current: str) -> bool:
+    lk, ck = _version_key(latest), _version_key(current)
+    return (
+        lk > ck
+        if lk is not None and ck is not None
+        else latest.strip().lstrip("v") != current.strip().lstrip("v")
+    )
 
 
-def _opencode_status(timeout: float) -> BinaryStatus:
-    out = run(["pacman", "-Q", "opencode"], timeout=timeout, check=False)
-    current = out.stdout.strip().split()[-1] if out.returncode == 0 else "not installed"
-    pending = run(["pacman", "-Qu", "opencode"], timeout=timeout, check=False)
-    lines = [ln for ln in pending.stdout.splitlines() if ln.startswith("opencode ")]
-    if lines:
-        return BinaryStatus("opencode", current, lines[0].split()[-1], True)
-    return BinaryStatus("opencode", current, current, False, "no pending pacman upgrade")
-
-
-def _pi_status(timeout: float) -> BinaryStatus:
-    binary = shutil.which("pi")
-    if binary is None:
-        return BinaryStatus("pi", "not installed", "", False, "pi not on PATH")
-    out = run([binary, "--version"], timeout=timeout, check=False)
-    current = out.stdout.strip().splitlines()[0].strip() if out.stdout.strip() else "unknown"
-    try:
-        payload = _http_json(
-            "https://registry.npmjs.org/@earendil-works%2fpi-coding-agent/latest",
-            timeout,
-            "pi version info",
-        )
-        latest = payload.get("version") if isinstance(payload, dict) else None
-    except ScriptError as err:
-        return BinaryStatus("pi", current, "", False, f"{err}")
-    if not latest:
-        return BinaryStatus("pi", current, "", False, "npm gave no version")
-    return BinaryStatus("pi", current, str(latest), str(latest) != current)
-
-
-def _pig_status(timeout: float) -> BinaryStatus:
-    receipt = HOME / ".pig/install-receipt"
-    current = "unknown"
-    if receipt.is_file():
-        for line in receipt.read_text(encoding="utf-8").splitlines():
-            if line.startswith("pig-version="):
-                current = line.split("=", 1)[1].strip()
-    binary = shutil.which("pig")
-    if binary is None and current == "unknown":
-        return BinaryStatus("pig", "not installed", "", False, "pig not on PATH")
-    try:
-        payload = _http_json(
-            "https://github.com/MichaelKinsy/PiG/releases/latest/download/update.json",
-            timeout,
-            "pig version info",
-        )
-    except ScriptError as err:
-        return BinaryStatus("pig", current, "", False, f"{err}")
-    latest: str | None = None
-    if isinstance(payload, dict):
-        for key in ("version", "tag", "latest"):
-            if payload.get(key):
-                latest = str(payload[key]).lstrip("v")
-                break
-        if latest is None:
-            binaries = payload.get("binaries") or {}
-            entry = binaries.get("linux/amd64") or {}
-            url = str(entry.get("url") or "")
-            m = re.search(r"/v?(\d+\.\d+\.\d+)/", url) or re.search(
-                r"pig-(\d+\.\d+\.\d+)-", url
-            )
-            if m:
-                latest = m.group(1)
-    if latest is None:
-        return BinaryStatus("pig", current, "", False, "release feed gave no version")
-    return BinaryStatus("pig", current, latest, latest != current)
-
-
-def _check_binaries(timeout: float) -> list[BinaryStatus]:
-    """Collect versions. Per-harness failures become notes, never aborts."""
-    statuses: list[BinaryStatus] = []
-    for name, func in (
-        ("opencode", _opencode_status),
-        ("pi", _pi_status),
-        ("pig", _pig_status),
-    ):
-        try:
-            statuses.append(func(timeout))
-        except (ScriptError, OSError, IndexError, ValueError) as err:
-            statuses.append(BinaryStatus(name, "unknown", "", False, f"check failed: {err}"))
-    return statuses
+def _pi_fast_version(binary: str) -> str | None:
+    with contextlib.suppress(OSError):
+        for parent in list(Path(binary).resolve().parents)[:4]:
+            with contextlib.suppress(OSError, ValueError):
+                ver = _as_dict(
+                    json.loads((parent / "package.json").read_text(encoding="utf-8"))
+                ).get("version")
+                if isinstance(ver, str) and ver:
+                    return ver
+    return None
 
 
 def _read_version(harness: str, timeout: float) -> str:
-    """Best-effort current version string; '' when it cannot be read."""
     try:
-        if harness == "opencode":
-            out = run(["pacman", "-Q", "opencode"], timeout=timeout, check=False)
-            return out.stdout.strip().split()[-1] if out.returncode == 0 else ""
-        binary = shutil.which(harness)
-        if binary is None:
+        if (binary := shutil.which(harness)) is None:
             return ""
-        if harness == "pig":
-            out = run([binary, "version"], timeout=timeout, check=False)
-        else:
-            out = run([binary, "--version"], timeout=timeout, check=False)
-        # stdout only: a stderr fallback would treat an error message as a
-        # version, and the per-harness parsers would scrape a number out of it.
-        text = out.stdout.strip().splitlines()
-        if not text:
+        out = run(
+            [binary, "version" if harness == "pig" else "--version"], timeout=timeout
+        )
+        lines = out.stdout.strip().splitlines()
+        if out.returncode != 0 or not lines:
             return ""
-        if harness == "pig":
-            return text[0].split(":")[-1].strip()  # first line is "pig: 0.4.1"
-        return text[0].strip()  # pi prints the bare version
+        return lines[0].split(":")[-1].strip() if harness == "pig" else lines[0].strip()
     except (ScriptError, OSError, IndexError, ValueError):
         return ""
 
 
-def _snapper_presnapshot(timeout: float) -> None:
-    """Best-effort btrfs pre-snapshot before the pacman upgrade."""
-    if shutil.which("snapper") is None:
-        emit("note: snapper is not installed; skipping the safety snapshot")
-        return
-    configs = run(["snapper", "list-configs"], timeout=timeout, check=False)
-    if configs.returncode != 0 or "root" not in configs.stdout:
-        emit("note: no snapper backup set up; skipping the safety snapshot")
-        return
-    result = run(
-        ["snapper", "create", "-t", "pre", "-c", "number", "-d", "Pre-harness-sync snapshot"],
-        timeout=timeout,
-        check=False,
-        mutates=True,
-    )
-    if result.returncode != 0:
-        emit("note: safety snapshot failed; continuing anyway")
-    else:
-        emit("safety snapshot taken")
+def _pi_status(timeout: float) -> BinaryStatus:
+    if (binary := shutil.which("pi")) is None:
+        return BinaryStatus("pi", "not installed", "", False, "pi not on PATH")
+    cur = _pi_fast_version(binary) or _read_version("pi", timeout) or "unknown"
+    try:
+        payload = _http_json(NPM_PI_URL, timeout, "pi version info")
+    except ScriptError as err:
+        return BinaryStatus("pi", cur, "", False, str(err))
+    latest = payload.get("version") if isinstance(payload, dict) else None
+    if not isinstance(latest, str) or not latest:
+        return BinaryStatus("pi", cur, "", False, "npm gave no version")
+    return BinaryStatus("pi", cur, latest, cur != "unknown" and _is_newer(latest, cur))
+
+
+def _pig_status(timeout: float) -> BinaryStatus:
+    receipt, cur, url = HOME / ".pig/install-receipt", "unknown", PIG_URL
+    if receipt.is_file():
+        for line in receipt.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("pig-version="):
+                cur = line.split("=", 1)[1].strip() or "unknown"
+            elif line.startswith("update-source="):
+                url = line.split("=", 1)[1].strip() or url
+    binary = shutil.which("pig")
+    if cur == "unknown" and binary is not None:
+        cur = _read_version("pig", timeout) or "unknown"
+    if binary is None and cur == "unknown":
+        return BinaryStatus("pig", "not installed", "", False, "pig not on PATH")
+    try:
+        payload = _http_json(url, timeout, "pig version info")
+    except ScriptError as err:
+        return BinaryStatus("pig", cur, "", False, str(err))
+    latest: str | None = None
+    if isinstance(payload, dict):
+        latest = next(
+            (
+                str(payload[k]).lstrip("v")
+                for k in ("version", "tag", "latest")
+                if payload.get(k)
+            ),
+            None,
+        )
+        if latest is None:
+            burl = str(
+                _as_dict(_as_dict(payload.get("binaries")).get("linux/amd64")).get(
+                    "url"
+                )
+                or ""
+            )
+            if m := (
+                re.search(r"/v?(\d+\.\d+\.\d+)/", burl)
+                or re.search(r"pig-(\d+\.\d+\.\d+)-", burl)
+            ):
+                latest = m.group(1)
+    if not latest:
+        return BinaryStatus("pig", cur, "", False, "release feed gave no version")
+    return BinaryStatus("pig", cur, latest, cur != "unknown" and _is_newer(latest, cur))
 
 
 def _upgrade_binaries(statuses: list[BinaryStatus], timeout: float) -> dict[str, str]:
-    """Run each harness's own updater interactively. Must be called outside step().
-
-    Returns {harness: outcome}. Updaters run only when an update is pending.
-    """
     outcomes: dict[str, str] = {}
     for st in statuses:
         if st.current in ("not installed", "unknown"):
             outcomes[st.harness] = f"skipped ({st.note or st.current})"
-            continue
-        if not st.update:
+        elif not st.update:
             outcomes[st.harness] = "current"
-            continue
-        try:
-            before = _read_version(st.harness, timeout)
-            if st.harness == "opencode":
-                _snapper_presnapshot(timeout)
+        else:
+            try:
+                flags = ["--self"] if st.harness == "pi" else []
                 run_interactive(
-                    ["sudo", "pacman", "-S", "--needed", "opencode"],
-                    timeout=UPDATE_TIMEOUT,
-                    mutates=True,
-                    label="opencode: upgrade",
+                    [shutil.which(st.harness) or st.harness, "update", *flags],
+                    label=f"{st.harness}: upgrade",
                 )
-            elif st.harness == "pi":
-                binary = shutil.which("pi") or "pi"
-                run_interactive(
-                    [binary, "update", "--self"],
-                    timeout=UPDATE_TIMEOUT,
-                    mutates=True,
-                    label="pi: upgrade",
-                )
-            elif st.harness == "pig":
-                binary = shutil.which("pig") or "pig"
-                run_interactive(
-                    [binary, "update"],
-                    timeout=UPDATE_TIMEOUT,
-                    mutates=True,
-                    label="pig: upgrade",
-                )
-            after = _read_version(st.harness, timeout)
-            if DRY_RUN:
-                outcomes[st.harness] = "dry-run"
-            elif not after:
-                # It ran, but now it cannot report a version. An updater that
-                # breaks its own binary must not read as a successful update.
-                outcomes[st.harness] = f"FAILED: no version after upgrading ({st.harness} looks broken)"
-            elif before and before != after:
-                outcomes[st.harness] = f"updated to {after}"
-            elif before:
-                outcomes[st.harness] = "current"
-            else:
-                outcomes[st.harness] = f"updated (version now {after})"
-        except ScriptError as err:
-            outcomes[st.harness] = f"FAILED: {err}"
+                if DRY_RUN:
+                    outcomes[st.harness] = "dry-run"
+                elif not (after := _read_version(st.harness, timeout)):
+                    outcomes[st.harness] = (
+                        f"FAILED: no version after upgrading ({st.harness} looks broken)"
+                    )
+                else:
+                    outcomes[st.harness] = (
+                        f"updated to {after}" if st.current != after else "current"
+                    )
+            except ScriptError as err:
+                outcomes[st.harness] = f"FAILED: {err}"
     return outcomes
 
 
-def _extension_versions(harness: str, timeout: float) -> dict[str, str]:
-    """Installed extension versions from `<harness> list`; {} when unreadable.
+def _extension_versions_fast(harness: str) -> dict[str, str] | None:
+    agent_dir = HOME / f".{harness}/agent"
+    try:
+        settings = json.loads((agent_dir / "settings.json").read_text(encoding="utf-8"))
+        pkgs = settings.get("packages") if isinstance(settings, dict) else None
+        if pkgs == []:
+            return {}
+        if not isinstance(pkgs, list) or not all(
+            isinstance(p, str) and p.startswith("npm:") for p in pkgs
+        ):
+            return None
+        npm_dir = agent_dir / "npm"
+        deps = json.loads((npm_dir / "package.json").read_text(encoding="utf-8")).get(
+            "dependencies"
+        )
+        if not isinstance(deps, dict) or len(deps) < len(pkgs):
+            return None
+        found: dict[str, str] = {}
+        for dep in deps:
+            meta = json.loads(
+                (npm_dir / "node_modules" / dep / "package.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            found[str(meta["name"])] = str(meta["version"])
+        return found
+    except (OSError, ValueError, KeyError):
+        return None
 
-    `list` prints a source line (two spaces) then its install path (four spaces);
-    the version is read from the package.json at that path.
-    """
-    binary = shutil.which(harness)
-    if binary is None:
+
+def _extension_versions(harness: str, timeout: float) -> dict[str, str]:
+    if (fast := _extension_versions_fast(harness)) is not None:
+        return fast
+    if (binary := shutil.which(harness)) is None:
         return {}
     try:
-        out = run([binary, "list"], timeout=timeout, check=False)
+        out = run([binary, "list"], timeout=timeout)
     except ScriptError:
+        return {}
+    if out.returncode != 0:
         return {}
     found: dict[str, str] = {}
     for line in out.stdout.splitlines():
-        if not line.startswith("    "):
-            continue
-        try:
-            meta = json.loads((Path(line.strip()) / "package.json").read_text(encoding="utf-8"))
-            found[str(meta["name"])] = str(meta["version"])
-        except (OSError, ValueError, KeyError):
-            continue
+        if line.startswith("    "):
+            with contextlib.suppress(OSError, ValueError, KeyError):
+                meta = json.loads(
+                    (Path(line.strip()) / "package.json").read_text(encoding="utf-8")
+                )
+                found[str(meta["name"])] = str(meta["version"])
     return found
 
 
 def _update_extensions(timeout: float) -> dict[str, str]:
-    """Run each harness's own extension updater. Must be called outside step().
-
-    Returns {harness: outcome}. pi and pig report which packages changed;
-    opencode only reports that the check ran.
-    """
     outcomes: dict[str, str] = {}
-    for harness in ("opencode", "pi", "pig"):
-        binary = shutil.which(harness)
-        if binary is None:
-            outcomes[harness] = "skipped (not installed)"
+    for h in ("pi", "pig"):
+        if (binary := shutil.which(h)) is None:
+            outcomes[h] = "skipped (not installed)"
             continue
         try:
-            if harness == "opencode":
+            if DRY_RUN:
                 run_interactive(
-                    [binary, "plugin", "update"],
-                    timeout=UPDATE_TIMEOUT,
-                    mutates=True,
-                    label="opencode: extensions",
+                    [binary, "update", "--extensions"], label=f"{h}: extensions"
                 )
-                outcomes[harness] = "dry-run" if DRY_RUN else "checked"
+                outcomes[h] = "dry-run"
                 continue
-            before = _extension_versions(harness, timeout)
+            before = _extension_versions(h, timeout)
             run_interactive(
-                [binary, "update", "--extensions"],
-                timeout=UPDATE_TIMEOUT,
-                mutates=True,
-                label=f"{harness}: extensions",
+                [binary, "update", "--extensions"], label=f"{h}: extensions"
             )
-            after = _extension_versions(harness, timeout)
+            after = _extension_versions(h, timeout)
         except ScriptError as err:
-            outcomes[harness] = f"FAILED: {err}"
+            outcomes[h] = f"FAILED: {err}"
             continue
         changed = [
-            f"{name} {before[name]}->{ver}"
-            for name, ver in sorted(after.items())
-            if name in before and before[name] != ver
+            f"{n} {before[n]}->{v}" if n in before else f"{n} +{v}"
+            for n, v in sorted(after.items())
+            if before.get(n) != v
         ]
-        if DRY_RUN:
-            outcomes[harness] = "dry-run"
-        else:
-            outcomes[harness] = f"updated: {', '.join(changed)}" if changed else "current"
+        outcomes[h] = f"updated: {', '.join(changed)}" if changed else "current"
     return outcomes
 
 
-# --- planning --------------------------------------------------------------------
-
-
-def _config_parse_error(harness: str, path: Path, old_text: str, err: Exception) -> ScriptError:
-    """Turn a parse failure into advice: what is wrong and where a copy lives."""
-    backup = f"{BACKUP_ROOT} (named {harness}-{path.name})"
-    if not old_text.strip():
-        return ScriptError(
-            f"{harness} settings file is empty: {path}",
-            hint=f"restore a copy from {backup}",
-        )
-    return ScriptError(
-        f"{harness} settings file does not parse: {err}",
-        hint=f"fix the file by hand, or restore a copy from {backup}",
-    )
-
-
-def _plan_target(
-    harness: str, path: Path, fmt: str, catalog: dict[str, list[Model]]
-) -> list[Plan]:
-    """Build write plans for one catalog row (models file plus settings fixes)."""
-    old_text = path.read_text(encoding="utf-8")
-    plans: list[Plan] = []
-    if fmt == "opencode-jsonc":
-        try:
-            data = json.loads(strip_jsonc(old_text))
-        except json.JSONDecodeError as err:
-            raise _config_parse_error(harness, path, old_text, err) from err
-        new_data, added, removed, created, added_ids, removed_ids = _opencode_update(data, catalog)
-        for prov_id in created:
-            emit(f"note: {prov_id} was not in {path.name}; added it")
-        plans.append(
-            Plan(harness, path, fmt, _serialize_json(new_data), old_text,
-                 added, removed, added_ids=added_ids, removed_ids=removed_ids)
-        )
-    elif fmt == "pi-models":
-        try:
-            data = json.loads(old_text)
-        except json.JSONDecodeError as err:
-            raise _config_parse_error(harness, path, old_text, err) from err
-        new_data, added, removed, created, added_ids, removed_ids = _pi_update(data, catalog)
-        for prov_id in created:
-            emit(f"note: {prov_id} was not in {path.name}; added it")
-        plans.append(
-            Plan(harness, path, fmt, _serialize_json(new_data), old_text,
-                 added, removed, added_ids=added_ids, removed_ids=removed_ids)
-        )
-        settings_path = path.parent / "settings.json"
-        if settings_path.is_file():
-            fixed, notes = _fix_pi_settings(
-                harness, settings_path.read_text(encoding="utf-8"), new_data, set(catalog),
-                [(pid, m.id) for pid, ms in catalog.items() for m in ms if m.free],
-            )
-            for note in notes:
-                emit(f"note: {harness} settings: {note}")
-            if fixed is not None:
-                old_settings = settings_path.read_text(encoding="utf-8")
-                plans.append(
-                    Plan(harness, settings_path, "pi-settings", fixed, old_settings, 0, 0)
-                )
-    else:
+def _plan_target(harness: str, path: Path, fmt: str, models: list[Model]) -> list[Plan]:
+    if fmt not in ("opencode-jsonc", "pi-models"):
         raise ScriptError(
             f"{harness} has a settings type I don't know: {fmt}",
             hint="use one of: opencode-jsonc, pi-models",
         )
+    old_text = path.read_text(encoding="utf-8")
+    data = _load_json_dict(old_text, harness, path, jsonc=(fmt == "opencode-jsonc"))
+    new_data, added, removed, adds, rems = _update_models(
+        data, models, harness, path, fmt
+    )
+    plans = [
+        Plan(
+            harness,
+            path,
+            fmt,
+            _dump_json(new_data),
+            old_text,
+            added,
+            removed,
+            adds,
+            rems,
+        )
+    ]
+    if fmt == "pi-models" and (sp := path.parent / "settings.json").is_file():
+        old_s = sp.read_text(encoding="utf-8")
+        fixed, notes = _fix_pi_settings(
+            harness, old_s, new_data, [(PROVIDER_ID, m.id) for m in models if m.free]
+        )
+        for note in notes:
+            emit(f"note: {harness} settings: {note}")
+        if fixed is not None:
+            plans.append(Plan(harness, sp, "pi-settings", fixed, old_s, 0, 0))
     return plans
 
 
-def _short_label(plan: Plan) -> str:
-    if plan.fmt == "pi-settings":
+def _short_label(p: Plan) -> str:
+    if p.fmt == "pi-settings":
         return "settings fixed"
-    bits = []
-    if plan.added:
-        bits.append(f"+{plan.added}")
-    if plan.removed:
-        bits.append(f"-{plan.removed}")
+    bits = ([f"+{p.added}"] if p.added else []) + (
+        [f"-{p.removed}"] if p.removed else []
+    )
     return " ".join(bits) if bits else "refreshed"
 
 
-# --- the job ---------------------------------------------------------------
+def _unique_backup_dir() -> Path:
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    cand, i = BACKUP_ROOT / stamp, 1
+    while cand.exists():
+        cand, i = BACKUP_ROOT / f"{stamp}-{i}", i + 1
+    return cand
+
+
+def _print_model_summary(todo: list[Plan], show_diff: bool) -> None:
+    if not todo:
+        print("Models are up to date.")
+        return
+    verb = "Would update" if DRY_RUN else "Updated"
+    m_plans, changed_h = (
+        [p for p in todo if p.fmt != "pi-settings"],
+        sorted({p.harness for p in todo}),
+    )
+    if not m_plans:
+        print(f"{verb} settings in: {', '.join(changed_h)}.")
+    elif (
+        len(sigs := {(tuple(p.added_ids), tuple(p.removed_ids)) for p in m_plans}) == 1
+    ):
+        adds, rems = next(iter(sigs))
+        bits = ([f"+{len(adds)}"] if adds else []) + ([f"-{len(rems)}"] if rems else [])
+        delta = f" ({' '.join(bits)})" if bits else ""
+        model_h = sorted({p.harness for p in m_plans})
+        print(f"{verb} models in: {', '.join(model_h)}{delta}.")
+        for sign, mids in (("+", adds), ("-", rems)):
+            for mid in mids:
+                print(f"  {sign} {mid}")
+        if settings_only := sorted(
+            {p.harness for p in todo if p.fmt == "pi-settings"} - set(model_h)
+        ):
+            print(f"{verb} settings in: {', '.join(settings_only)}.")
+    else:
+        parts = [
+            f"{p.harness} ({_short_label(p)})" if p.added or p.removed else p.harness
+            for p in m_plans
+        ]
+        parts.extend(
+            f"{h} (settings)" for h in changed_h if all(p.harness != h for p in m_plans)
+        )
+        print(f"{verb} models in: {', '.join(parts)}.")
+        for sign, attr in (("+", "added_ids"), ("-", "removed_ids")):
+            owners: dict[str, list[str]] = {}
+            for p in m_plans:
+                for mid in getattr(p, attr):
+                    owners.setdefault(mid, []).append(p.harness)
+            for mid, hs in owners.items():
+                print(
+                    f"  {sign} {mid}{'' if len(hs) == len(m_plans) else f' ({', '.join(hs)})'}"
+                )
+    if DRY_RUN:
+        if show_diff:
+            for p in todo:
+                d = difflib.unified_diff(
+                    p.old_text.splitlines(True),
+                    p.new_text.splitlines(True),
+                    f"{p.path} (current)",
+                    f"{p.path} (new)",
+                )
+                print("".join(d), end="")
+        print("Rerun without --dry-run to apply.\nNothing was changed.")
+
+
+def _report_outcome(
+    kind: str, outcomes: dict[str, str], items: list[str], sep: str
+) -> None:
+    if DRY_RUN and any(o == "dry-run" for o in outcomes.values()):
+        print(
+            f"Would also update {kind.lower()}: {', '.join(sorted(h for h, o in outcomes.items() if o == 'dry-run'))}."
+        )
+    elif items:
+        print(f"Updated {kind.lower()}: {sep.join(items)}.")
+    elif all(o.startswith("skipped") for o in outcomes.values()):
+        print(f"{kind}: all skipped.")
+    else:
+        print(f"{kind} are up to date.")
+
+
+def _fetch_and_check(
+    timeout: float, api_key: str
+) -> tuple[list[Model], list[BinaryStatus]]:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+    try:
+        m_fut = pool.submit(_fetch_models, timeout, api_key)
+        b_futs = {
+            n: pool.submit(fn, timeout)
+            for n, fn in (
+                ("pi", _pi_status),
+                ("pig", _pig_status),
+            )
+        }
+        models = m_fut.result()
+        statuses: list[BinaryStatus] = []
+        for name, fut in b_futs.items():
+            try:
+                statuses.append(fut.result())
+            except (ScriptError, OSError, IndexError, ValueError) as err:
+                statuses.append(
+                    BinaryStatus(name, "unknown", "", False, f"check failed: {err}")
+                )
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown(wait=True)
+    return models, statuses
 
 
 def work(args: argparse.Namespace) -> None:
-    """Replace this body. Keep each unit of work inside step()."""
     catalog_md = Path(args.catalog).expanduser()
     if not catalog_md.is_file():
         raise ScriptError(
@@ -1182,122 +1016,69 @@ def work(args: argparse.Namespace) -> None:
         )
 
     with step("Read the program list"):
-        targets = _read_targets(catalog_md)
-        if not targets:
+        if not (targets := _read_targets(catalog_md)):
             raise ScriptError(
                 f"{catalog_md} lists no programs",
-                hint="it should hold a table: harness | config file | format",
+                hint="it should hold: harness | config file | format",
             )
         for harness, path, _fmt in targets:
             if not path.is_file():
+                hint = f"a previous copy may be in {BACKUP_ROOT} (named {harness}-{path.name})"
                 raise ScriptError(
-                    f"{harness}: settings file not found: {path}",
-                    hint=f"a previous copy may be in {BACKUP_ROOT} "
-                    f"(named {harness}-{path.name})",
+                    f"{harness}: settings file not found: {path}", hint=hint
                 )
+        if not (api_key := os.environ.get(API_KEY_ENV, "")):
+            raise ScriptError(
+                f"{API_KEY_ENV} is not set", hint="add it to ~/.config/agent-env.sh"
+            )
 
-    catalogs: dict[str, list[Model]] = {}
-    down: list[str] = []
-    first_error: ScriptError | None = None
-    with step("Check the online model lists"):
-        for gw in GATEWAYS:
-            try:
-                models = _fetch_models(gw, args.timeout)
-            except ScriptError as err:
-                down.append(gw.id)
-                first_error = first_error or err
-                msg = f"{err} - {err.hint}" if err.hint else f"{err}"
-                emit(f"note: {msg}; {gw.id}'s models were left untouched")
-                continue
-            if not models:
-                raise ScriptError(
-                    f"{gw.id} sent an empty list; stopped so none of your files are emptied"
-                )
-            catalogs[gw.id] = models
-        if not catalogs and first_error:
-            raise first_error  # every gateway failed; report the first failure
-    detail: list[str] = []
-    counts = ", ".join(f"{gid} {len(models)}" for gid, models in catalogs.items())
-    detail.append(f"{'catalog':<8}  {counts}")
-    if down:
-        detail.append(f"{'skipped':<8}  {', '.join(down)} (gateway unreachable; models left as-is)")
+    with step("Check online models and versions"):
+        models, statuses = _fetch_and_check(args.timeout, api_key)
 
     with step("Compare online lists with your files"):
-        plans: list[Plan] = []
-        for harness, path, fmt in targets:
-            plans.extend(_plan_target(harness, path, fmt, catalogs))
+        plans = [
+            p for h, path, fmt in targets for p in _plan_target(h, path, fmt, models)
+        ]
 
-    with step("Check program versions"):
-        statuses = _check_binaries(args.timeout)
+    detail = [f"{'catalog':<8}  {PROVIDER_ID} {len(models)}"]
     vw = max(len(st.current) for st in statuses)
     for st in statuses:
-        if st.current in ("not installed", "unknown"):
-            state = st.note or "missing"
-        elif st.note and not st.latest and not st.update:
-            state = "check failed"
-        elif st.update and st.latest:
-            state = f"-> {st.latest}"
-        else:
-            state = "current"
+        state = (
+            (st.note or "missing")
+            if st.current in ("not installed", "unknown")
+            else (
+                "check failed"
+                if st.note and not st.latest and not st.update
+                else (f"-> {st.latest}" if st.update and st.latest else "current")
+            )
+        )
         detail.append(f"{st.harness:<8}  {st.current:<{vw}}  {state}")
 
     todo = [p for p in plans if p.new_text != p.old_text]
-    changed = sorted({p.harness for p in todo})
-    delta_bits = []
-    if sum(p.added for p in todo):
-        delta_bits.append(f"+{sum(p.added for p in todo)}")
-    if sum(p.removed for p in todo):
-        delta_bits.append(f"-{sum(p.removed for p in todo)}")
-    delta = f" ({' '.join(delta_bits)})" if delta_bits else ""
     detail.append(f"{'files':<8}  {len(todo)}/{len(plans)} changed")
-    for plan in todo:
-        detail.append(f"{plan.harness:<8}  {_short_label(plan)}  {plan.path}")
+    detail.extend(f"{p.harness:<8}  {_short_label(p)}  {p.path}" for p in todo)
 
-    if not todo:
-        print("Models are up to date.")
-    elif DRY_RUN:
-        print(f"Would update models in: {', '.join(changed)}{delta}.")
-        print("Rerun without --dry-run to apply.")
-        for plan in todo:
-            for mid in plan.added_ids:
-                print(f"  + {mid}")
-            for mid in plan.removed_ids:
-                print(f"  - {mid}")
-        if args.diff:
-            for plan in todo:
-                diff = "".join(
-                    difflib.unified_diff(
-                        plan.old_text.splitlines(keepends=True),
-                        plan.new_text.splitlines(keepends=True),
-                        fromfile=f"{plan.path} (current)",
-                        tofile=f"{plan.path} (new)",
-                    )
-                )
-                print(diff, end="")
-        print("Nothing was changed.")
-    else:
-        stamped = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        backup_dir = BACKUP_ROOT / stamped
-        for plan in todo:
-            with step(f"Save {plan.harness} settings"):
-                backup_dir.mkdir(parents=True, exist_ok=True)
-                # pi and pig share the file name models.json: prefix with the
-                # harness so one backup cannot overwrite the other.
-                shutil.copy2(plan.path, backup_dir / f"{plan.harness}-{plan.path.name}")
-                write_atomic(plan.path, plan.new_text)
-        for old in sorted(BACKUP_ROOT.iterdir())[:-10] if BACKUP_ROOT.is_dir() else []:
+    if todo and not DRY_RUN:
+        backup_dir = _unique_backup_dir()
+        with step("Save updated configs"):
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            for p in todo:
+                shutil.copy2(p.path, backup_dir / f"{p.harness}-{p.path.name}")
+                write_atomic(p.path, p.new_text)
+        backups = (
+            sorted(p for p in BACKUP_ROOT.iterdir() if p.is_dir())
+            if BACKUP_ROOT.is_dir()
+            else []
+        )
+        for old in backups[:-10]:
             shutil.rmtree(old, ignore_errors=True)
         detail.append(f"{'backups':<8}  {backup_dir}")
-        print(f"Updated models in: {', '.join(changed)}{delta}.")
-        for plan in todo:
-            for mid in plan.added_ids:
-                print(f"  + {mid}")
-            for mid in plan.removed_ids:
-                print(f"  - {mid}")
 
-    # Interactive updaters need the terminal; never run them under step().
-    outcomes = _upgrade_binaries(statuses, args.timeout)
-    extensions = _update_extensions(args.timeout)
+    _print_model_summary(todo, args.diff)
+    outcomes, extensions = (
+        _upgrade_binaries(statuses, args.timeout),
+        _update_extensions(args.timeout),
+    )
     failed = {h: o for h, o in outcomes.items() if o.startswith("FAILED")}
     failed.update(
         {f"{h} extensions": o for h, o in extensions.items() if o.startswith("FAILED")}
@@ -1307,69 +1088,62 @@ def work(args: argparse.Namespace) -> None:
             f"could not update: {', '.join(failed)}",
             detail="; ".join(f"{h}: {o}" for h, o in failed.items()),
         )
-    updated = sorted(h for h, o in outcomes.items() if o.startswith("updated"))
-    detail.append(f"{'upgrades':<8}  " + ", ".join(f"{h} {o}" for h, o in outcomes.items()))
-    if DRY_RUN and any(o == "dry-run" for o in outcomes.values()):
-        would = sorted(h for h, o in outcomes.items() if o == "dry-run")
-        print(f"Would also update programs: {', '.join(would)}.")
-    elif updated:
-        print(f"Updated programs: {', '.join(updated)}.")
-    else:
-        print("Programs are up to date.")
-    detail.append(f"{'plugins':<8}  " + ", ".join(f"{h} {o}" for h, o in extensions.items()))
-    ext_updated = [f"{h} ({o[9:]})" for h, o in sorted(extensions.items()) if o.startswith("updated")]
-    if DRY_RUN and any(o == "dry-run" for o in extensions.values()):
-        would = sorted(h for h, o in extensions.items() if o == "dry-run")
-        print(f"Would also update extensions: {', '.join(would)}.")
-    elif ext_updated:
-        print(f"Updated extensions: {'; '.join(ext_updated)}.")
-    else:
-        print("Extensions are up to date.")
 
+    detail.append(
+        f"{'upgrades':<8}  " + ", ".join(f"{h} {o}" for h, o in outcomes.items())
+    )
+    _report_outcome(
+        "Programs",
+        outcomes,
+        sorted(h for h, o in outcomes.items() if o.startswith("updated")),
+        ", ",
+    )
+    detail.append(
+        f"{'plugins':<8}  " + ", ".join(f"{h} {o}" for h, o in extensions.items())
+    )
+    _report_outcome(
+        "Extensions",
+        extensions,
+        [
+            f"{h} ({o[9:]})"
+            for h, o in sorted(extensions.items())
+            if o.startswith("updated")
+        ],
+        "; ",
+    )
     if VERBOSE:
         print("--- details ---")
-        for line in detail:
-            print(line)
-
-
-# --- entry point -----------------------------------------------------------
+        print("\n".join(detail))
 
 
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog=PROG, description=(__doc__ or "").splitlines()[0]
-    )
-    parser.add_argument(
+    p = argparse.ArgumentParser(prog=PROG, description=(__doc__ or "").splitlines()[0])
+    p.add_argument(
         "-n", "--dry-run", action="store_true", help="show changes without making them"
     )
-    parser.add_argument(
+    p.add_argument(
         "-t",
         "--timeout",
         type=float,
         default=DEFAULT_TIMEOUT,
         metavar="SEC",
-        help=f"per-command time limit in seconds (default {DEFAULT_TIMEOUT:g})",
+        help="per-command time limit",
     )
-    parser.add_argument(
+    p.add_argument(
         "--catalog",
         default=str(DEFAULT_CATALOG),
         metavar="PATH",
-        help=f"catalog.md holding the harness target table (default {DEFAULT_CATALOG})",
+        help="catalog.md target table path",
     )
-    parser.add_argument(
-        "--diff",
-        action="store_true",
-        help="with --dry-run, show full unified diffs per file",
+    p.add_argument(
+        "--diff", action="store_true", help="with --dry-run, show unified diffs"
     )
-    parser.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help="show full details, command output and tracebacks",
+    p.add_argument(
+        "-v", "--verbose", action="store_true", help="show full details and tracebacks"
     )
-    args = parser.parse_args(argv)
-    if args.timeout <= 0:
-        parser.error("--timeout must be greater than 0")
+    args = p.parse_args(argv)
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        p.error("--timeout must be a finite number greater than 0")
     return args
 
 
@@ -1392,21 +1166,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if err.hint:
             emit(f"{_paint('2', 'hint:')}  {err.hint}")
         if VERBOSE and err.detail:
-            emit(_safe(err.detail))
+            emit(_CTRL_RE.sub("", err.detail))
         return err.code
     except KeyboardInterrupt:
         emit(_paint("33", "interrupted"))
         return EXIT_INTERRUPT
-    except BrokenPipeError:  # e.g. `NAME | head`
+    except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 0
-    except Exception as err:  # a bug, not an expected failure
+    except Exception as err:
         emit(f"{_paint('31', 'error:')} unexpected {type(err).__name__}: {err}")
-        emit(
-            traceback.format_exc().rstrip()
-            if VERBOSE
-            else f"{_paint('2', 'hint:')}  rerun with -v for the traceback"
-        )
+        hint = f"{_paint('2', 'hint:')}  rerun with -v for the traceback"
+        emit(traceback.format_exc().rstrip() if VERBOSE else hint)
         return EXIT_FAIL
     return 0
 
