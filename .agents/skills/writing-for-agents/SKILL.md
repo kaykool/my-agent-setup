@@ -52,5 +52,5 @@ Apply every pass when reviewing or refactoring an agent document:
 1. **Pointer pass**: front-loaded leading words, distinct branch triggers, minimal context load, right invocation mode.
 2. **Runtime and consistency pass**: valid Antigravity tools, resolving relative links, zero internal contradictions.
 3. **Pruning pass**: no-ops deleted, duplicates collapsed, volatile caches dropped.
-4. **Gate pass**: checkable completion criteria and exact verification commands.
+4. **Gate pass**: input precondition gate for cold/underspecified runs (ask or verify before acting), checkable completion criteria, and exact verification commands.
 5. **Hierarchy pass**: ordered workflow first; branch-only detail disclosed behind pointers.

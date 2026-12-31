@@ -21,5 +21,6 @@ The user requested a **retrospective** to improve the coding environment for fut
    - **Root cause**: why the failure or waste happened.
    - **Fix tier**: Tier 1, Tier 2, or Tier 3.
    - **Proposed change**: concrete, minimal edit or command.
+   - End with a brief **Summary & top priority** block naming the 1–2 highest-leverage actions to approve first.
 
 Wait for user approval before modifying files.

@@ -15,7 +15,7 @@
 
 - Follow KISS: prioritize clarity and minimal production diff over line count; preserve edge-case handling; omit dead code and speculative fallbacks.
 - Add abstractions or optimizations only for repeated patterns or measured bottleneck.
-- Never Write comments. Ddelete existing comments except compiler/linter/license. Edit or delete existing comments only in modified lines.
+- Never write comments. Delete existing comments except compiler/linter/license. Edit or delete existing comments only in modified lines.
 - Test observable behavior only for changed logic, bug fixes, or high-risk boundaries—one test per distinct production branch (parametrize variants).
 - Skip tests for trivial wrappers, compiler/type guarantees, and internal mock assertions; never create a new test suite unrequested.
 
@@ -28,3 +28,4 @@
   - Put one instruction per sentence, starting with an imperative verb.
   - Keep technical identifiers (commands, code, paths, quotes, citations) unchanged.
   - Relax a rule when strict STE blurs meaning or factual nuance.
+- In long responses, place the summary, verdict, or key takeaway at the end.
